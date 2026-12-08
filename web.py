@@ -789,11 +789,15 @@ async def _fetch_single_isaimini_poster(sem: asyncio.Semaphore, m: dict, force_v
                 pass
 
 
+IS_RENDER: bool = bool(os.environ.get("RENDER"))
+
+
 async def _background_fetch_posters(results: list[dict]):
     """Fetch and cache posters in the background concurrently without blocking search response."""
-    sem = asyncio.Semaphore(5)
+    sem = asyncio.Semaphore(2 if IS_RENDER else 5)
+    limit = 20 if IS_RENDER else 50
     tasks = []
-    for m in results[:50]:
+    for m in results[:limit]:
         curr_poster = m.get("poster_url") or m.get("poster")
         if not curr_poster or "isaidub.green" in curr_poster or ("/uploads/posters/" not in curr_poster and "media-amazon" not in curr_poster):
             if m.get("source") in ("isaimini", "isaidub") or m.get("is_direct"):
@@ -812,15 +816,19 @@ async def _background_fetch_posters(results: list[dict]):
 
 async def _initial_poster_backfill():
     """Backfill missing posters for existing database records across Torrents and Direct MP4 in background."""
-    await asyncio.sleep(2)
+    await asyncio.sleep(15 if IS_RENDER else 2)
+    tmv_limit = 20 if IS_RENDER else 60
+    isai_limit = 40 if IS_RENDER else 200
+    sem_size = 2 if IS_RENDER else 5
+
     # 1. Backfill torrent records
     try:
         with db.get_conn() as conn:
             rows = conn.execute(
-                "SELECT id, title, year, topic_url, poster_url FROM movies WHERE poster_url IS NULL OR poster_url = '' ORDER BY id DESC LIMIT 60"
+                f"SELECT id, title, year, topic_url, poster_url FROM movies WHERE poster_url IS NULL OR poster_url = '' ORDER BY id DESC LIMIT {tmv_limit}"
             ).fetchall()
         if rows:
-            sem = asyncio.Semaphore(4)
+            sem = asyncio.Semaphore(2 if IS_RENDER else 4)
             tasks = [_fetch_single_poster(sem, dict(r)) for r in rows]
             await asyncio.gather(*tasks, return_exceptions=True)
     except Exception:
@@ -830,10 +838,10 @@ async def _initial_poster_backfill():
     try:
         with isaimini_db.get_conn() as iconn:
             irows = iconn.execute(
-                "SELECT id, title, clean_title, year, url, poster FROM movies WHERE poster IS NULL OR poster = '' OR poster LIKE '%isaidub.green/uploads/posters%' ORDER BY year DESC, id DESC LIMIT 200"
+                f"SELECT id, title, clean_title, year, url, poster FROM movies WHERE poster IS NULL OR poster = '' OR poster LIKE '%isaidub.green/uploads/posters%' ORDER BY year DESC, id DESC LIMIT {isai_limit}"
             ).fetchall()
         if irows:
-            sem = asyncio.Semaphore(5)
+            sem = asyncio.Semaphore(sem_size)
             itasks = [_fetch_single_isaimini_poster(sem, dict(r)) for r in irows]
             await asyncio.gather(*itasks, return_exceptions=True)
     except Exception:
@@ -853,9 +861,11 @@ AUTO_SYNC_INTERVAL_SECONDS: int = 3600  # Run hourly
 async def _background_auto_sync():
     """Background cron loop that periodically fetches new releases from homepage into SQLite."""
     global _LAST_SYNC_TIME, _LAST_SYNC_STATUS, _LAST_SYNC_ADDED, _LAST_SYNC_TMV, _LAST_SYNC_DIRECT
+    import gc
     import time
-    # Wait 30 seconds after server launch before initial periodic sync
-    await asyncio.sleep(30)
+    # On Render (512 MB RAM), stagger first full sync by 15 min if DB is already seeded to avoid boot OOM spikes
+    initial_delay = 900 if (IS_RENDER and db.count_movies() >= 10) else 30
+    await asyncio.sleep(initial_delay)
     while True:
         try:
             print("[Auto-Sync Cron] Starting scheduled sync across Tamil(Torrents), TamilMov & TamDub...")
@@ -896,6 +906,8 @@ async def _background_auto_sync():
         except Exception as exc:
             _LAST_SYNC_STATUS = f"error: {exc}"
             print(f"[Auto-Sync Cron] Periodic sync encountered error: {exc}")
+        finally:
+            gc.collect()
 
         await asyncio.sleep(AUTO_SYNC_INTERVAL_SECONDS)
 
@@ -966,39 +978,12 @@ async def lifespan(app: FastAPI):
     sync_task = asyncio.create_task(_background_auto_sync())
 
     global _STREAMER_STATUS
-    # Spawn background node streamer if node is installed and not yet running on port 8778
+    # Spawn background node streamer locally; on Render (512 MB RAM) lazy-start only when torrent playback is requested
     streamer_proc = None
-    node_bin = shutil.which("node")
-    npm_bin = shutil.which("npm")
-    streamer_file = BASE_DIR / "streamer.js"
-    node_modules_dir = BASE_DIR / "node_modules"
-
-    if node_bin and streamer_file.exists():
-        try:
-            requests.get("http://127.0.0.1:8778/health", timeout=0.6)
-            _STREAMER_STATUS = "running (pre-existing)"
-        except Exception:
-            if not node_modules_dir.exists() and npm_bin:
-                try:
-                    print("[Lifespan] Installing npm dependencies for streamer...")
-                    subprocess.run([npm_bin, "install", "--omit=dev"], cwd=str(BASE_DIR), timeout=90)
-                except Exception as err:
-                    print(f"[Lifespan] npm install failed: {err}")
-
-            try:
-                log_path = BASE_DIR / "streamer.log"
-                log_file = open(log_path, "w", encoding="utf-8")
-                streamer_proc = subprocess.Popen(
-                    [node_bin, str(streamer_file)],
-                    cwd=str(BASE_DIR),
-                    stdout=log_file,
-                    stderr=subprocess.STDOUT,
-                )
-                _STREAMER_STATUS = f"running (pid {streamer_proc.pid})"
-                print(f"[Lifespan] Spawned background streamer.js (PID: {streamer_proc.pid})")
-            except Exception as proc_err:
-                _STREAMER_STATUS = f"spawn error: {proc_err}"
-                print(f"[Lifespan] Could not spawn streamer.js: {proc_err}")
+    if not IS_RENDER:
+        streamer_proc = _ensure_streamer_running(wait_ready=False)
+    else:
+        _STREAMER_STATUS = "idle (lazy-start on Render)"
 
     # Initialize and auto-sync active live domains (runs regardless of node status)
     domain_task = None
@@ -1022,9 +1007,10 @@ async def lifespan(app: FastAPI):
     sync_task.cancel()
     if domain_task:
         domain_task.cancel()
-    if streamer_proc and streamer_proc.poll() is None:
+    proc = streamer_proc or _STREAMER_PROC
+    if proc and proc.poll() is None:
         try:
-            streamer_proc.terminate()
+            proc.terminate()
         except Exception:
             pass
 
@@ -3364,6 +3350,59 @@ async def api_watchlist(urls: str = Query(..., description="Comma-separated topi
     return JSONResponse(movies)
 
 
+_STREAMER_PROC = None
+
+
+def _ensure_streamer_running(wait_ready: bool = True):
+    """Start Node.js WebTorrent streamer if not already listening on port 8778."""
+    global _STREAMER_STATUS, _STREAMER_PROC
+    try:
+        requests.get("http://127.0.0.1:8778/health", timeout=0.6)
+        _STREAMER_STATUS = "running (pre-existing)"
+        return _STREAMER_PROC
+    except Exception:
+        pass
+
+    node_bin = shutil.which("node")
+    npm_bin = shutil.which("npm")
+    streamer_file = BASE_DIR / "streamer.js"
+    node_modules_dir = BASE_DIR / "node_modules"
+    if not node_bin or not streamer_file.exists():
+        _STREAMER_STATUS = "node unavailable"
+        return None
+
+    if not node_modules_dir.exists() and npm_bin:
+        try:
+            print("[Streamer] Installing npm dependencies...")
+            subprocess.run([npm_bin, "install", "--omit=dev"], cwd=str(BASE_DIR), timeout=90)
+        except Exception as err:
+            print(f"[Streamer] npm install failed: {err}")
+
+    try:
+        log_path = BASE_DIR / "streamer.log"
+        log_file = open(log_path, "w", encoding="utf-8")
+        _STREAMER_PROC = subprocess.Popen(
+            [node_bin, str(streamer_file)],
+            cwd=str(BASE_DIR),
+            stdout=log_file,
+            stderr=subprocess.STDOUT,
+        )
+        _STREAMER_STATUS = f"running (pid {_STREAMER_PROC.pid})"
+        print(f"[Streamer] Spawned background streamer.js (PID: {_STREAMER_PROC.pid})")
+        if wait_ready:
+            import time as _t
+            for _ in range(20):
+                try:
+                    requests.get("http://127.0.0.1:8778/health", timeout=0.4)
+                    break
+                except Exception:
+                    _t.sleep(0.25)
+    except Exception as proc_err:
+        _STREAMER_STATUS = f"spawn error: {proc_err}"
+        print(f"[Streamer] Could not spawn streamer.js: {proc_err}")
+    return _STREAMER_PROC
+
+
 @app.get("/api/stream-health")
 async def api_stream_health(request: Request):
     """Verify if the local Node.js WebTorrent streamer (port 8778) is running."""
@@ -3391,6 +3430,7 @@ async def proxy_stream(request: Request, magnet: str = Query(...)):
 
     def _fetch():
         try:
+            _ensure_streamer_running(wait_ready=True)
             clean_magnet = quote(magnet, safe=":?=&")
             return requests.get(
                 f"http://127.0.0.1:8778/stream?magnet={clean_magnet}",
@@ -3433,6 +3473,7 @@ async def proxy_info(magnet: str = Query(...)):
     """Reverse proxy torrent metadata & peer swarm stats from the background streamer engine."""
     def _fetch():
         try:
+            _ensure_streamer_running(wait_ready=True)
             clean_magnet = quote(magnet, safe=":?=&")
             r = requests.get(f"http://127.0.0.1:8778/info?magnet={clean_magnet}", timeout=5)
             return r.status_code, r.json()

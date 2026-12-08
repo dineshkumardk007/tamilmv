@@ -1,6 +1,6 @@
 {
   "tamilmv": {
-    "active_host": "www.1tamilmv.io",
+    "active_host": "www.1tamilmv.capital",
     "protocol": "https",
     "label": "Tamil(Torrents)",
     "mirrors": [
@@ -21,7 +21,8 @@
       "www.1tamilmv.yt",
       "www.1tamilmv.lat",
       "www.1tamilmv.biz",
-      "www.1tamilmv.click"
+      "www.1tamilmv.click",
+      "www.1tamilmv.ceo"
     ]
   },
   "isaidub": {
@@ -38,17 +39,19 @@
     ]
   },
   "moviesda": {
-    "active_host": "moviezda.co",
+    "active_host": "www.isaimini.here",
     "protocol": "https",
     "label": "TamilMov (Direct)",
     "mirrors": [
-      "moviezda.co",
       "moviezda.me",
       "moviesda.ski",
       "isaimini.com.co",
       "moviesda.net",
       "isaimini.io",
-      "isaiminimob.com"
+      "isaimini.co",
+      "isaiminimob.com",
+      "www.isaimini.here",
+      "moviezda.co"
     ]
   },
   "toonplay": {
